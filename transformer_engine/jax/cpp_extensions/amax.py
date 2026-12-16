@@ -39,15 +39,43 @@ class AmaxScope(Enum):
     FSDP = 3
 
     def all_reduce_amax_along_TPSP_and_FSDP(self, amax, data_spec, transpose_batch_sequence, mesh):
-        """Reduce the amax based on its scope"""
+        """Reduce the amax based on its scope.
+
+        For the TPSP and FSDP scopes the amax is additionally reduced (max) over every other
+        mesh axis that shards the quantized tensor (except pipeline parallelism). Per-tensor
+        scaling produces a single scale per tensor, and the GEMM partitioning may all-gather the
+        quantized data along any of those axes (e.g. FSDP-style weights or batch-sharded
+        activations on an expert/data axis) while leaving the scale_inv "unsharded". Without a
+        global amax, the gathered shards would be dequantized with the local rank's scale.
+        """
+        if self is AmaxScope.LOCAL:
+            return amax
         gmesh = global_mesh_resource()
         sequence_dim = 0 if transpose_batch_sequence else 1
+        reduced = set()
+
+        def _reduce(axis):
+            nonlocal amax
+            if axis is None or axis in reduced:
+                return
+            reduced.add(axis)
+            amax = lax_paral_op(amax, jax.lax.pmax, axis, mesh)
+
         # Run AR across TPSP only when tensor-sequence is detected in the input spec
         if self is AmaxScope.TPSP and data_spec[sequence_dim] == gmesh.tpsp_resource:
-            return lax_paral_op(amax, jax.lax.pmax, gmesh.tpsp_resource, mesh)
+            _reduce(gmesh.tpsp_resource)
         # Run AR across FSDP
         if self is AmaxScope.FSDP:
-            return lax_paral_op(amax, jax.lax.pmax, gmesh.fsdp_resource, mesh)
+            _reduce(gmesh.fsdp_resource)
+        # Run AR across any remaining mesh axis that shards the tensor, so that every shard
+        # that can be gathered by the GEMM shares one scale.
+        for entry in data_spec:
+            axes = entry if isinstance(entry, (tuple, list)) else (entry,)
+            for axis in axes:
+                if axis is None or axis == gmesh.pp_resource or axis not in mesh.axis_names:
+                    continue
+                if mesh.shape[axis] > 1:
+                    _reduce(axis)
         return amax
 
 
