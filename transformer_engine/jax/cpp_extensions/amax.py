@@ -19,6 +19,8 @@ from .misc import (
 from ..sharding import (
     global_mesh_resource,
     lax_paral_op,
+    resource_axes,
+    resource_names,
 )
 from ..quantize import (
     get_wgrad_sign_vector,
@@ -39,15 +41,32 @@ class AmaxScope(Enum):
     FSDP = 3
 
     def all_reduce_amax_along_TPSP_and_FSDP(self, amax, data_spec, transpose_batch_sequence, mesh):
-        """Reduce the amax based on its scope"""
+        """Reduce the amax based on its scope.
+
+        Per-tensor scaling uses one scale per tensor, and the GEMM partitioning may all-gather
+        the quantized data along any axis it is sharded on while leaving ``scale_inv``
+        unsharded. Every axis the data can be gathered along must therefore share one amax,
+        otherwise gathered shards are dequantized with the local rank's scale.
+
+        ``MeshResource.fsdp_resource`` declares the axes that may shard weights and the batch.
+        A tensor may use any subset of them, so the amax is reduced (max) over the declared
+        axes that actually appear in the tensor's ``data_spec``. The TPSP scope additionally
+        reduces over ``tpsp_resource`` when the sequence dim is sharded on it.
+        """
+        if self is AmaxScope.LOCAL:
+            return amax
         gmesh = global_mesh_resource()
         sequence_dim = 0 if transpose_batch_sequence else 1
         # Run AR across TPSP only when tensor-sequence is detected in the input spec
         if self is AmaxScope.TPSP and data_spec[sequence_dim] == gmesh.tpsp_resource:
-            return lax_paral_op(amax, jax.lax.pmax, gmesh.tpsp_resource, mesh)
-        # Run AR across FSDP
-        if self is AmaxScope.FSDP:
-            return lax_paral_op(amax, jax.lax.pmax, gmesh.fsdp_resource, mesh)
+            amax = lax_paral_op(amax, jax.lax.pmax, gmesh.tpsp_resource, mesh)
+        # Run AR across the declared FSDP axes that shard this tensor
+        sharded_on = set()
+        for entry in data_spec:
+            sharded_on |= resource_names(entry)
+        fsdp_axes = tuple(a for a in resource_axes(gmesh.fsdp_resource, mesh) if a in sharded_on)
+        if fsdp_axes:
+            amax = lax_paral_op(amax, jax.lax.pmax, frozenset(fsdp_axes), mesh)
         return amax
 
 

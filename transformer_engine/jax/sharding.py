@@ -386,7 +386,11 @@ class MeshResource:
         dp_resource: Axis name, or set of axis names, for data parallelism (batch sharding), default is None
         tp_resource: Axis name for tensor parallelism (hidden dimension sharding), default is None
         tpsp_resource: Axis name for tensor sequence parallelism (hidden and sequence sharding), default is None
-        fsdp_resource: Axis name, or set of axis names, for full-sharded data parallelism, default is None
+        fsdp_resource: Axis name, or set of axis names, for full-sharded data parallelism,
+            default is None. A set declares which mesh axes may shard weights and the batch (the
+            axes that together span one model replica); a tensor may use any subset of them.
+            E.g. with expert parallelism that also shards non-expert weights, pass
+            ``frozenset({"fsdp", "expert"})``.
         pp_resource: Axis name for pipeline parallelism (layer sharding), default is None
         cp_resource: Axis name for context parallelism (sequence sharding), default is None
         ep_resource: Axis name for expert parallelism. Dispatch input tokens
