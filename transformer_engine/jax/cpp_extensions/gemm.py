@@ -54,6 +54,7 @@ from ..sharding import (
     global_mesh_resource,
     tpsp_axis_size,
     dp_or_fsdp_axis_size,
+    resource_names,
 )
 
 
@@ -1001,8 +1002,9 @@ class GemmPrimitive(BasePrimitive):
                     None
                     if spec is not None
                     and (
-                        spec == gsr.fsdp_resource
-                        or (isinstance(spec, tuple) and gsr.fsdp_resource in spec)
+                        not resource_names(gsr.fsdp_resource).isdisjoint(
+                            spec if isinstance(spec, tuple) else (spec,)
+                        )
                     )
                     else spec
                 )

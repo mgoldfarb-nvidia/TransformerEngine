@@ -24,7 +24,7 @@ from jax.sharding import NamedSharding, PartitionSpec
 
 import transformer_engine_jax
 from .base import BasePrimitive, register_primitive
-from ..sharding import global_mesh_resource, get_mesh_axis_size
+from ..sharding import global_mesh_resource, get_mesh_axis_size, resource_names
 from ..version_utils import is_collective_stream_supported
 
 
@@ -140,7 +140,9 @@ def _leading_axis_ok(spec):
     """
     gsr = global_mesh_resource()
     ep_axis = gsr.ep_resource
-    outer_axes = tuple(a for a in (gsr.dp_resource, gsr.fsdp_resource) if a is not None)
+    outer_axes = tuple(
+        sorted((resource_names(gsr.dp_resource) | resource_names(gsr.fsdp_resource)) - {ep_axis})
+    )
     if len(spec) < 2 or ep_axis is None:
         return False, ep_axis, outer_axes
     if any(ax is not None for ax in spec[1:]):
@@ -153,6 +155,15 @@ def _leading_axis_ok(spec):
     return all(a in allowed for a in elts), ep_axis, outer_axes
 
 
+def _outer_names(resource, ep_axis):
+    """Axis names of a dp/fsdp resource other than the EP axis itself.
+
+    A framework may list the EP axis among its FSDP axes (it shards non-expert weights
+    over it); that axis is the EP axis, not an outer dp/fsdp axis.
+    """
+    return resource_names(resource) - {ep_axis}
+
+
 def _ep_outer_axis():
     """The single dp/fsdp axis (if any) sitting outside ep on EP-output tensors.
 
@@ -161,13 +172,25 @@ def _ep_outer_axis():
 
     A dp/fsdp axis that is sized 1 in the active mesh is treated as absent so
     we don't pin EP-output specs to a degenerate axis that JAX may collapse.
+    The EP axis itself is ignored if it is listed in dp/fsdp_resource.
     """
     gsr = global_mesh_resource()
-    if gsr.dp_resource is not None and get_mesh_axis_size(gsr.dp_resource) > 1:
-        return gsr.dp_resource
-    if gsr.fsdp_resource is not None and get_mesh_axis_size(gsr.fsdp_resource) > 1:
-        return gsr.fsdp_resource
-    return gsr.dp_resource or gsr.fsdp_resource
+    outer = {}
+    for role in ("dp_resource", "fsdp_resource"):
+        names = _outer_names(getattr(gsr, role), gsr.ep_resource)
+        if len(names) > 1:
+            raise NotImplementedError(
+                f"MeshResource.{role}={getattr(gsr, role)!r} names several mesh axes besides the"
+                " EP axis, which is not supported with expert parallelism: the EP"
+                " dispatch/combine layout carries a single outer dp/fsdp axis."
+            )
+        outer[role] = next(iter(names)) if names else None
+    dp, fsdp = outer["dp_resource"], outer["fsdp_resource"]
+    if dp is not None and get_mesh_axis_size(dp) > 1:
+        return dp
+    if fsdp is not None and get_mesh_axis_size(fsdp) > 1:
+        return fsdp
+    return dp or fsdp
 
 
 def _ep_leading_dims(is_outer):

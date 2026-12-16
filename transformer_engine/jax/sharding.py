@@ -9,9 +9,10 @@ tensor parallelism (TP), pipeline parallelism (PP), and full-sharded data
 parallelism (FSDP). It includes functions for sharding constraints, mesh management,
 and collective operations.
 """
+
 from contextlib import contextmanager
-from dataclasses import dataclass
-from typing import Callable, Optional
+from dataclasses import dataclass, fields
+from typing import Callable, Collection, FrozenSet, Optional, Tuple, Union
 import warnings
 
 import jax
@@ -46,9 +47,58 @@ def _get_mesh():
     return jax.sharding.get_abstract_mesh()
 
 
-def _get_mesh_info(resource: str, mesh: jax.sharding.Mesh):
-    assert resource in mesh.axis_names, f"{resource} is not in the axis_names of Mesh {mesh}."
-    return mesh.shape[resource], resource
+# A mesh resource is either a single mesh axis name or, for the roles that allow it
+# (see ``MeshResource``), a collection of mesh axis names.
+AxisNames = Union[str, Collection[str]]
+
+
+def resource_names(resource: Optional[AxisNames]) -> FrozenSet[str]:
+    """Return the mesh axis names named by a resource as a frozenset (empty for ``None``)."""
+    if resource is None:
+        return frozenset()
+    if isinstance(resource, str):
+        return frozenset((resource,))
+    return frozenset(resource)
+
+
+def resource_axes(resource: Optional[AxisNames], mesh: jax.sharding.Mesh = None) -> Tuple[str, ...]:
+    """Return the mesh axes named by a resource as a tuple ordered like ``mesh.axis_names``.
+
+    A set of names has no order of its own, so the mesh's axis order is used to get a
+    deterministic tuple (e.g. for a compound ``PartitionSpec`` entry).
+    """
+    names = resource_names(resource)
+    if not names:
+        return ()
+    if mesh is None:
+        mesh = _get_mesh()
+    missing = names - set(mesh.axis_names)
+    assert not missing, f"{sorted(missing)} is not in the axis_names of Mesh {mesh}."
+    return tuple(a for a in mesh.axis_names if a in names)
+
+
+def _resource_to_pspec_entry(resource: Optional[AxisNames], mesh: jax.sharding.Mesh = None):
+    """Convert a resource to a single ``PartitionSpec`` entry (None, a name, or a tuple of names)."""
+    if resource is None:
+        return None
+    if isinstance(resource, str):
+        return resource
+    axes = resource_axes(resource, mesh)
+    if not axes:
+        return None
+    return axes[0] if len(axes) == 1 else axes
+
+
+def _get_mesh_info(resource: AxisNames, mesh: jax.sharding.Mesh):
+    """Return ``(size, axis_name_or_names)`` for a single axis name or a set of axis names."""
+    if isinstance(resource, str):
+        assert resource in mesh.axis_names, f"{resource} is not in the axis_names of Mesh {mesh}."
+        return mesh.shape[resource], resource
+    axes = resource_axes(resource, mesh)
+    size = 1
+    for axis in axes:
+        size *= mesh.shape[axis]
+    return size, (axes[0] if len(axes) == 1 else axes)
 
 
 def _validate_mesh_resource_configuration(mesh_resource):
@@ -96,7 +146,9 @@ def get_sharding_map_logic_axis_to_mesh_axis():
     is_fsdp_enabled = gsr.fsdp_resource is not None and get_mesh_axis_size(gsr.fsdp_resource) > 1
 
     te_logical_axis_to_mesh_axis = {
-        BATCH_AXES: gsr.fsdp_resource if is_fsdp_enabled else gsr.dp_resource,
+        BATCH_AXES: _resource_to_pspec_entry(
+            gsr.fsdp_resource if is_fsdp_enabled else gsr.dp_resource, mesh
+        ),
         SEQLEN_AXES: None,
         SEQLEN_TP_AXES: gsr.tpsp_resource,
         SEQLEN_CP_AXES: gsr.cp_resource,
@@ -105,7 +157,7 @@ def get_sharding_map_logic_axis_to_mesh_axis():
         HIDDEN_TP_AXES: gsr.tpsp_resource if is_tpsp_enabled else gsr.tp_resource,
         JOINED_AXES: None,
         W_NO_SHARD_AXES: None,
-        W_FSDP_AXES: gsr.fsdp_resource,
+        W_FSDP_AXES: _resource_to_pspec_entry(gsr.fsdp_resource, mesh),
         W_TP_AXES: gsr.tpsp_resource if is_tpsp_enabled else gsr.tp_resource,
         W_JOINED_AXES: None,
     }
@@ -267,7 +319,8 @@ def get_num_devices_in_mesh(mesh=None):
 
 def get_mesh_axis_size(axis, mesh=None):
     """
-    Get the axis size of the given mesh.
+    Get the axis size of the given mesh. ``axis`` may be a name or a set of names,
+    in which case the product of the axes' sizes is returned.
     If the mesh is None, it would be replaced
     by the global mesh.
     """
@@ -276,6 +329,11 @@ def get_mesh_axis_size(axis, mesh=None):
 
     if axis is None:
         return 1
+
+    if not isinstance(axis, str):
+        # A set of axis names: the size is the product of the axes' sizes.
+        size, _ = _get_mesh_info(axis, mesh)
+        return size
 
     assert axis in mesh.shape, f"{axis} is not a axis of the given mesh {mesh.shape}"
     return mesh.shape[axis]
@@ -325,10 +383,10 @@ class MeshResource:
     for different types of parallelism in distributed training.
 
     Attributes:
-        dp_resource: Axis name for data parallelism (batch sharding), default is None
+        dp_resource: Axis name, or set of axis names, for data parallelism (batch sharding), default is None
         tp_resource: Axis name for tensor parallelism (hidden dimension sharding), default is None
         tpsp_resource: Axis name for tensor sequence parallelism (hidden and sequence sharding), default is None
-        fsdp_resource: Axis name for full-sharded data parallelism, default is None
+        fsdp_resource: Axis name, or set of axis names, for full-sharded data parallelism, default is None
         pp_resource: Axis name for pipeline parallelism (layer sharding), default is None
         cp_resource: Axis name for context parallelism (sequence sharding), default is None
         ep_resource: Axis name for expert parallelism. Dispatch input tokens
@@ -339,13 +397,38 @@ class MeshResource:
             on the leading ``ep_size`` dim.
     """
 
-    dp_resource: str = None
-    tp_resource: str = None
-    tpsp_resource: str = None
-    fsdp_resource: str = None
-    pp_resource: str = None
-    cp_resource: str = None
-    ep_resource: str = None
+    dp_resource: Optional[AxisNames] = None
+    tp_resource: Optional[str] = None
+    tpsp_resource: Optional[str] = None
+    fsdp_resource: Optional[AxisNames] = None
+    pp_resource: Optional[str] = None
+    cp_resource: Optional[str] = None
+    ep_resource: Optional[str] = None
+
+    # Roles that may name more than one mesh axis. For example a framework that shards
+    # non-expert weights and the batch over both an "fsdp" and an "expert" axis can pass
+    # ``fsdp_resource=frozenset({"fsdp", "expert"})``. All other roles name exactly one axis.
+    _MULTI_AXIS_FIELDS = ("dp_resource", "fsdp_resource")
+
+    def __post_init__(self):
+        for f in fields(self):
+            value = getattr(self, f.name)
+            if value is None or isinstance(value, str):
+                continue
+            if f.name not in self._MULTI_AXIS_FIELDS:
+                raise TypeError(
+                    f"MeshResource.{f.name} must be a single mesh axis name (str) or None, got"
+                    f" {value!r}. Only {self._MULTI_AXIS_FIELDS} accept a set of axis names."
+                )
+            names = frozenset(value)
+            if not all(isinstance(n, str) for n in names):
+                raise TypeError(f"MeshResource.{f.name} must contain only str, got {value!r}.")
+            # Normalize: no names -> None, one name -> that name, several -> frozenset.
+            setattr(
+                self,
+                f.name,
+                None if not names else (next(iter(names)) if len(names) == 1 else names),
+            )
 
 
 _GLOBAL_MESH_RESOURCE = None
@@ -385,8 +468,8 @@ def global_mesh_resource() -> MeshResource:
     return _GLOBAL_MESH_RESOURCE
 
 
-def get_active_resource_axis(resource_name: str) -> Optional[str]:
-    """Resolve a :class:`MeshResource` attribute to its mesh axis name,
+def get_active_resource_axis(resource_name: str) -> Optional[AxisNames]:
+    """Resolve a :class:`MeshResource` attribute to its mesh axis name(s),
     or return ``None`` if that resource is not active.
 
     "Active" means all three are true:
@@ -405,16 +488,24 @@ def get_active_resource_axis(resource_name: str) -> Optional[str]:
             ``"fsdp_resource"`` or ``"ep_resource"``.
 
     Returns:
-        The mesh axis name when active, else ``None``.
+        The mesh axis name when active, else ``None``. For a resource naming several
+        axes, a tuple (ordered like the mesh) of those with more than 1 device, or a
+        single name if only one is active.
     """
     if not is_mesh_available():
         return None
     if _GLOBAL_MESH_RESOURCE is None:
         return None
     axis = getattr(_GLOBAL_MESH_RESOURCE, resource_name)
-    if axis is None or get_mesh_axis_size(axis) <= 1:
+    if axis is None:
         return None
-    return axis
+    if isinstance(axis, str):
+        return axis if get_mesh_axis_size(axis) > 1 else None
+    mesh = _get_mesh()
+    active = tuple(a for a in resource_axes(axis, mesh) if mesh.shape[a] > 1)
+    if not active:
+        return None
+    return active[0] if len(active) == 1 else active
 
 
 def all_reduce_sum_along_dp_fsdp(x: jnp.array, mesh: jax.sharding.Mesh):
